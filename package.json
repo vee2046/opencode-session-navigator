@@ -1,0 +1,43 @@
+{
+  "name": "opencode-session-navigator",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "OpenCode Desktop v2 侧边栏插件：列出当前会话的用户消息（点击滚动定位）以及会话中出现的图片、文档、链接与文件等素材。",
+  "license": "MIT",
+  "author": "vee2046",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vee2046/opencode-session-navigator.git"
+  },
+  "homepage": "https://github.com/vee2046/opencode-session-navigator#readme",
+  "bugs": {
+    "url": "https://github.com/vee2046/opencode-session-navigator/issues"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "session",
+    "navigator",
+    "outline",
+    "assets",
+    "sidebar"
+  ],
+  "exports": {
+    ".": "./src/index.ts",
+    "./gui-experimental": "./dist/gui-experimental.cjs"
+  },
+  "scripts": {
+    "build": "vite build",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@opencode/plugin": "latest"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0",
+    "@types/node": "^22.0.0",
+    "solid-js": "^1.9.0",
+    "vite": "^7.0.0",
+    "vite-plugin-solid": "^2.11.0"
+  }
+}
