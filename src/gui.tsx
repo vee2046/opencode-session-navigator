@@ -3,7 +3,7 @@
  *
  * Adds to OpenCode Desktop:
  * - a side panel tab "会话导航" listing the current session's user messages
- *   (click one to scroll the timeline to it via the app's `#message-<id>` hash)
+ *   (click one to jump to it through the app router's `#message-<id>` timeline navigation)
  *   and the assets mentioned in the session (images, documents, links, files
  *   from attachments, message text and assistant tool calls),
  * - a palette command and a side-panel "+" menu entry to open the panel.
@@ -77,69 +77,42 @@ function messageHash(id: string): string {
   return `#message-${id}`
 }
 
-function parseMessageHash(value: string): string | null {
-  const prefix = "#message-"
-  if (!value.startsWith(prefix)) return null
-  const id = value.slice(prefix.length)
-  return id || null
+interface TimelineTarget {
+  row: HTMLElement
+  scroller: HTMLElement
+  titleHeight: number
 }
 
-function findTimelineScroller(): HTMLElement | null {
+/** Locate the mounted target row and its visible timeline scroller. */
+function findTimelineTarget(id: string): TimelineTarget | null {
   if (typeof document === "undefined") return null
-  const isVisible = (el: Element): boolean => {
-    const rect = el.getBoundingClientRect()
-    return (
-      rect.width > 0 &&
-      rect.height > 0 &&
-      rect.bottom > 0 &&
-      rect.top < window.innerHeight &&
-      rect.right > 0 &&
-      rect.left < window.innerWidth
-    )
-  }
-  const rows = Array.from(document.querySelectorAll("[data-message-id]"))
-  const anchor = rows.find(isVisible) ?? null
-  const candidates: (Element | null)[] = [anchor]
-  if (!anchor) {
-    candidates.push(
-      ...Array.from(document.querySelectorAll("[data-session-title]")).filter(isVisible),
-      ...rows.filter((row) => (row as HTMLElement).offsetParent !== null),
-    )
-  }
+  const escaped = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(id) : id.replace(/"/g, '\\"')
+  const candidates = [document.getElementById(`message-${id}`), document.querySelector(`[data-message-id="${escaped}"][data-timeline-row="UserMessage"]`)]
   for (const candidate of candidates) {
-    let node: HTMLElement | null = candidate?.parentElement ?? null
+    if (!(candidate instanceof HTMLElement)) continue
+    const rect = candidate.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) continue
+    let node = candidate.parentElement
     while (node) {
       const style = window.getComputedStyle(node)
-      if (/(auto|scroll)/.test(style.overflowY) && node.scrollHeight > node.clientHeight + 8) return node
+      if (/(auto|scroll)/.test(style.overflowY) && node.scrollHeight > node.clientHeight + 8) {
+        const title = node.querySelector("[data-session-title]")
+        return { row: candidate, scroller: node, titleHeight: title instanceof HTMLElement ? title.offsetHeight : 0 }
+      }
       node = node.parentElement
     }
   }
   return null
 }
 
-function findTimelineMessage(id: string, scroller?: HTMLElement | null): HTMLElement | null {
-  try {
-    if (scroller) {
-      const escaped = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(id) : id.replace(/"/g, '\\"')
-      const byId = scroller.querySelector(`[id="message-${escaped}"]`) ?? scroller.querySelector(`[data-message-id="${escaped}"][data-timeline-row="UserMessage"]`)
-      if (byId instanceof HTMLElement) return byId
-    }
-    const byId = document.getElementById(`message-${id}`)
-    if (byId instanceof HTMLElement) return byId
-    const escaped = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(id) : id.replace(/"/g, '\\"')
-    const row = document.querySelector(`[data-message-id="${escaped}"][data-timeline-row="UserMessage"]`)
-    return row instanceof HTMLElement ? row : null
-  } catch {
-    return null
+/** Align the mounted target just below the sticky session header. */
+function alignTimelineTarget(target: TimelineTarget): void {
+  const scrollerRect = target.scroller.getBoundingClientRect()
+  const rowRect = target.row.getBoundingClientRect()
+  const top = Math.max(0, rowRect.top - scrollerRect.top + target.scroller.scrollTop - target.titleHeight)
+  if (Math.abs(top - target.scroller.scrollTop) > 2) {
+    target.scroller.scrollTo({ top, behavior: "auto" })
   }
-}
-
-function waitForFrame(): Promise<void> {
-  return new Promise((resolve) => requestAnimationFrame(() => resolve()))
-}
-
-function wait(ms: number): Promise<void> {
-  return new Promise((resolve) => window.setTimeout(resolve, ms))
 }
 
 function segmentStyle(): Record<string, string> {
@@ -227,139 +200,106 @@ function Navigator(props: { session: MountedSession }) {
     }
   }
 
-  const [activeMessageID, setActiveMessageID] = createSignal<string | null>(
-    typeof window !== "undefined" ? parseMessageHash(window.location.hash) : null,
-  )
-  if (typeof window !== "undefined") {
-    const onHash = () => setActiveMessageID(parseMessageHash(window.location.hash))
-    window.addEventListener("hashchange", onHash)
-    window.addEventListener("popstate", onHash)
-    onCleanup(() => {
-      window.removeEventListener("hashchange", onHash)
-      window.removeEventListener("popstate", onHash)
-    })
-  }
-
-  let jumpToken = 0
+  const [activeMessageID, setActiveMessageID] = createSignal<string | null>(null)
+  let jumpSeq = 0
+  let jumpTimer: number | undefined
+  let alignTimer: number | undefined
+  onCleanup(() => {
+    if (jumpTimer !== undefined) window.clearTimeout(jumpTimer)
+    if (alignTimer !== undefined) window.clearTimeout(alignTimer)
+  })
 
   /**
-   * Scroll the conversation timeline to a user message.
+   * Ask the app's own router to navigate to a link. Solid Router intercepts
+   * clicks on internal <a> elements, so a synthetic click on a hidden anchor
+   * updates the desktop app's in-memory route (it does not use window.location
+   * or the browser history) and triggers its built-in timeline handling for
+   * `#message-<id>`: revealing virtualized rows, loading earlier pages when
+   * needed, and scrolling the target message into view.
    *
-   * The timeline is virtualized, so an off-screen row does not exist in the
-   * DOM yet. Scroll the timeline's own scroller and binary-search the scroll
-   * offset using the mounted rows' message ids until the target row renders,
-   * then align it to the top of the viewport. The URL hash is kept as a state
-   * marker without triggering the app's own hash handling (which only reacts
-   * when its router observes a navigation).
+   * Returns true when the router handled the click. The window guard prevents
+   * the browser default action if the router did not intercept it.
    */
-  async function jumpToMessage(id: string): Promise<void> {
-    if (typeof window === "undefined") return
-    const token = ++jumpToken
-    setActiveMessageID(id)
+  function clickInternalLink(url: string): boolean {
+    const anchor = document.createElement("a")
+    anchor.href = url
+    anchor.setAttribute("replace", "")
+    anchor.setAttribute("noscroll", "")
+    anchor.style.display = "none"
+    document.body.appendChild(anchor)
+    let handled = false
+    const guard = (event: MouseEvent) => {
+      handled = event.defaultPrevented
+      if (!event.defaultPrevented) event.preventDefault()
+    }
+    const event = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, view: window })
+    window.addEventListener("click", guard)
     try {
-      window.history.replaceState(
-        window.history.state,
-        "",
-        `${window.location.pathname}${window.location.search}${messageHash(id)}`,
-      )
-    } catch {
-      // history may be unavailable; scrolling still works
+      anchor.dispatchEvent(event)
+    } finally {
+      window.removeEventListener("click", guard)
+      anchor.remove()
     }
-    const scroller = findTimelineScroller()
-    if (!scroller) return
-    const settleScroll = (target: HTMLElement) => {
-      target.scrollIntoView({ behavior: "smooth", block: "start" })
-      window.setTimeout(() => {
-        if (token !== jumpToken) return
-        const row = findTimelineMessage(id, scroller)
-        if (!row) return
-        const rel = row.getBoundingClientRect().top - scroller.getBoundingClientRect().top
-        if (rel < 0 || rel > 120) row.scrollIntoView({ behavior: "auto", block: "start" })
-      }, 480)
-    }
-    const mounted = findTimelineMessage(id, scroller)
-    if (mounted) {
-      settleScroll(mounted)
+    return handled
+  }
+
+  /**
+   * Wait for the app's navigation to mount the target row (virtualized rows
+   * and older history load asynchronously) and align it just below the sticky
+   * session header. Verification after a short settle also corrects the small
+   * offset the app sometimes leaves when it scrolls a virtualized row.
+   */
+  function scheduleAlignment(id: string, seq: number, deadline: number): void {
+    if (seq !== jumpSeq) return
+    const target = findTimelineTarget(id)
+    if (target) {
+      alignTimelineTarget(target)
+      alignTimer = window.setTimeout(() => {
+        alignTimer = undefined
+        if (seq !== jumpSeq) return
+        const settled = findTimelineTarget(id)
+        if (settled) alignTimelineTarget(settled)
+      }, 350)
       return
     }
-    const userOrder = new Map(userMessages().map((message, index) => [message.id, index]))
-    const targetOrder = userOrder.get(id)
-    const maxScroll = () => Math.max(0, scroller.scrollHeight - scroller.clientHeight)
-    const settle = async () => {
-      await waitForFrame()
-      await waitForFrame()
-      await wait(40)
+    if (Date.now() > deadline) return
+    alignTimer = window.setTimeout(() => {
+      alignTimer = undefined
+      scheduleAlignment(id, seq, deadline)
+    }, 120)
+  }
+
+  /**
+   * Jump the conversation timeline to a user message through the app route's
+   * `#message-<id>` navigation. The hash is always cleared first, then set
+   * after the router applies the intermediate navigation: the router ignores
+   * a navigation whose value is unchanged (for example re-clicking the same
+   * message, or a restored route that still carries the same hash).
+   */
+  function jumpToMessage(id: string): void {
+    if (typeof document === "undefined") return
+    const route = ctx.router.path()
+    if (!route) return
+    setActiveMessageID(id)
+    const seq = ++jumpSeq
+    if (jumpTimer !== undefined) {
+      window.clearTimeout(jumpTimer)
+      jumpTimer = undefined
     }
-    let found: HTMLElement | null = null
-    // Quick pass: jump to the offset estimated from the message's position in
-    // the loaded history, then fall back to a binary search over scroll offsets.
-    if (targetOrder !== undefined && userOrder.size > 1) {
-      scroller.scrollTop = Math.round(maxScroll() * (targetOrder / (userOrder.size - 1)))
-      await settle()
-      if (token !== jumpToken) return
-      found = findTimelineMessage(id, scroller)
+    if (alignTimer !== undefined) {
+      window.clearTimeout(alignTimer)
+      alignTimer = undefined
     }
-    if (!found) {
-      let lo = 0
-      let hi = maxScroll()
-      for (let i = 0; i < 28 && lo <= hi; i++) {
-        if (token !== jumpToken) return
-        hi = Math.max(hi, maxScroll())
-        const mid = Math.floor((lo + hi) / 2)
-        scroller.scrollTop = mid
-        await settle()
-        if (token !== jumpToken) return
-        found = findTimelineMessage(id, scroller)
-        if (found) break
-        const rows = Array.from(scroller.querySelectorAll("[data-message-id]"))
-        let minIndex = Infinity
-        let maxIndex = -Infinity
-        let sameTurn = false
-        for (const row of rows) {
-          const rowId = row.getAttribute("data-message-id")
-          if (!rowId) continue
-          const index = userOrder.get(rowId)
-          if (index === undefined) continue
-          if (index < minIndex) minIndex = index
-          if (index > maxIndex) maxIndex = index
-          if (index === targetOrder) sameTurn = true
-        }
-        if (sameTurn) {
-          // The target's turn is mounted but its user message row scrolled above.
-          hi = mid - 1
-          continue
-        }
-        if (targetOrder === undefined || maxIndex === -Infinity) {
-          // Fall back to lexicographic message id order.
-          let direction = 0
-          for (const row of rows) {
-            const rowId = row.getAttribute("data-message-id")
-            if (!rowId) continue
-            direction = rowId < id ? 1 : -1
-          }
-          if (direction === 0) break
-          if (direction > 0) lo = mid + 1
-          else hi = mid - 1
-          continue
-        }
-        if (maxIndex < targetOrder) lo = mid + 1
-        else if (minIndex > targetOrder) hi = mid - 1
-        else {
-          // Target order falls between mounted rows but its row is not rendered.
-          lo = mid + 1
-        }
+    clickInternalLink(route)
+    jumpTimer = window.setTimeout(() => {
+      jumpTimer = undefined
+      if (seq !== jumpSeq) return
+      if (!clickInternalLink(`${route}${messageHash(id)}`)) {
+        ctx.toast.show({ title: "跳转失败", description: "未能定位到对话中的该条消息", variant: "error" })
+        return
       }
-    }
-    if (token !== jumpToken) return
-    if (!found) {
-      ctx.toast.show({
-        title: "未找到该消息",
-        description: "会话可能尚未加载到这条消息",
-        variant: "error",
-      })
-      return
-    }
-    settleScroll(found)
+      scheduleAlignment(id, seq, Date.now() + 6000)
+    }, 150)
   }
 
   // Keep the transcript synced for the routed session (initial load / switch).
@@ -378,6 +318,16 @@ function Navigator(props: { session: MountedSession }) {
     lastSessionKey = key
     setQuery("")
     setKind("all")
+    setActiveMessageID(null)
+    jumpSeq += 1
+    if (jumpTimer !== undefined) {
+      window.clearTimeout(jumpTimer)
+      jumpTimer = undefined
+    }
+    if (alignTimer !== undefined) {
+      window.clearTimeout(alignTimer)
+      alignTimer = undefined
+    }
   })
 
   const rawMessages = createMemo(() => {
