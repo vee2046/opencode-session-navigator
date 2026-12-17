@@ -181,6 +181,24 @@ function Navigator(props: { session: MountedSession }) {
   const [query, setQuery] = createSignal("")
   const [hovered, setHovered] = createSignal<string | null>(null)
   const [moreLoading, setMoreLoading] = createSignal(false)
+  const [copied, setCopied] = createSignal<string | null>(null)
+  let copyTimer: number | undefined
+  onCleanup(() => {
+    if (copyTimer !== undefined) window.clearTimeout(copyTimer)
+  })
+
+  async function copyMessage(message: UserMessageItem): Promise<void> {
+    try {
+      await ctx.system.copy(message.text)
+      setCopied(message.id)
+      if (copyTimer !== undefined) window.clearTimeout(copyTimer)
+      copyTimer = window.setTimeout(() => {
+        setCopied((current) => (current === message.id ? null : current))
+      }, 1600)
+    } catch (error) {
+      ctx.toast.show({ title: "复制失败", description: errorMessage(error), variant: "error" })
+    }
+  }
 
   const [hash, setHash] = createSignal(typeof window !== "undefined" ? window.location.hash : "")
   if (typeof window !== "undefined") {
@@ -684,21 +702,20 @@ function Navigator(props: { session: MountedSession }) {
               {(message) => {
                 const active = () => activeMessageID() === message.id
                 const isHovered = () => hovered() === message.id
+                const isCopied = () => copied() === message.id
                 return (
-                  <button
-                    type="button"
-                    title="点击跳转到这条消息"
-                    onClick={() => jumpToMessage(message.id)}
+                  <div
                     onMouseEnter={() => setHovered(message.id)}
                     onMouseLeave={() => {
                       if (hovered() === message.id) setHovered(null)
                     }}
                     style={{
-                      display: "block",
+                      display: "flex",
+                      "align-items": "flex-start",
+                      gap: "2px",
                       width: "100%",
                       "box-sizing": "border-box",
-                      "text-align": "left",
-                      padding: "8px 10px",
+                      padding: "8px 4px 8px 10px",
                       margin: "0 0 4px",
                       "border-radius": "8px",
                       border: active()
@@ -710,41 +727,76 @@ function Navigator(props: { session: MountedSession }) {
                           ? "rgba(127,127,127,.13)"
                           : "transparent",
                       color: "inherit",
-                      cursor: "pointer",
                       "font-family": "inherit",
                       "font-size": "13px",
                       "line-height": "1.55",
                     }}
                   >
-                    <div
+                    <button
+                      type="button"
+                      title="点击跳转到这条消息"
+                      onClick={() => jumpToMessage(message.id)}
                       style={{
-                        display: "flex",
-                        "align-items": "center",
-                        gap: "6px",
-                        "font-size": "11px",
-                        opacity: "0.62",
-                        "margin-bottom": "2px",
-                        "line-height": "1.4",
+                        flex: "1",
+                        "min-width": "0",
+                        display: "block",
+                        padding: "0",
+                        margin: "0",
+                        border: "none",
+                        background: "transparent",
+                        color: "inherit",
+                        "text-align": "left",
+                        cursor: "pointer",
+                        "font-family": "inherit",
+                        "font-size": "inherit",
+                        "line-height": "inherit",
                       }}
                     >
-                      <span style={{ "font-weight": "600" }}>#{message.index}</span>
-                      <span>{formatClock(message.time)}</span>
-                      <Show when={message.files > 0}>
-                        <span>· {message.files} 个附件</span>
-                      </Show>
-                    </div>
-                    <div
+                      <div
+                        style={{
+                          display: "flex",
+                          "align-items": "center",
+                          gap: "6px",
+                          "font-size": "11px",
+                          opacity: "0.62",
+                          "margin-bottom": "2px",
+                          "line-height": "1.4",
+                        }}
+                      >
+                        <span style={{ "font-weight": "600" }}>#{message.index}</span>
+                        <span>{formatClock(message.time)}</span>
+                        <Show when={message.files > 0}>
+                          <span>· {message.files} 个附件</span>
+                        </Show>
+                      </div>
+                      <div
+                        style={{
+                          display: "-webkit-box",
+                          "-webkit-line-clamp": "3",
+                          "-webkit-box-orient": "vertical",
+                          overflow: "hidden",
+                          "overflow-wrap": "anywhere",
+                        }}
+                      >
+                        {previewText(message)}
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      title={isCopied() ? "已复制" : "复制这条消息"}
+                      aria-label={isCopied() ? "已复制" : "复制这条消息"}
+                      onClick={(event) => {
+                        event.stopPropagation()
+                        void copyMessage(message)
+                      }}
                       style={{
-                        display: "-webkit-box",
-                        "-webkit-line-clamp": "3",
-                        "-webkit-box-orient": "vertical",
-                        overflow: "hidden",
-                        "overflow-wrap": "anywhere",
+                        ...iconButtonStyle(),
+                        opacity: isCopied() ? "1" : "0.55",
                       }}
                     >
-                      {previewText(message)}
-                    </div>
-                  </button>
+                      <ctx.ui.Icon name={isCopied() ? "check" : "copy"} size="small" />
+                    </button>
+                  </div>
                 )
               }}
             </For>
