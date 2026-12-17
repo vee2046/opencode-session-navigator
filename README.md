@@ -69,7 +69,7 @@ npm run build
 
 - **服务端入口** `src/index.ts`：声明插件 id `session-navigator`（GUI 部分复用该 id）
 - **GUI 入口** `src/gui.tsx`：通过 `Plugin.define({ setup })` 注册侧栏 `Panel`、`Command` 与 `MenuItem`，使用 SolidJS 渲染面板；通过 `ctx.servers` / `session.server.data` 读取当前会话的消息数据（响应式，切换会话自动刷新）
-- **消息跳转**：设置 `window.location.hash = "#message-<用户消息 id>"`，触发桌面端时间线内置的 hash 定位逻辑（自动分页加载并平滑滚动到虚拟列表中的目标行）；若 hash 未变化则降级为对 `[data-message-id][data-timeline-row="UserMessage"]` 行调用 `scrollIntoView`
+- **消息跳转**：直接操作桌面端当前会话的时间线滚动容器（从可见的消息行向上找到可滚动祖先，避免命中后台标签页的隐藏时间线）。已渲染的目标行用 `scrollIntoView` 平滑对齐到顶部；未渲染的虚拟列表历史消息先按序号估算偏移，再对滚动位置二分搜索直到目标行挂载；地址栏 hash 仅通过 `history.replaceState` 作为高亮标记，不再依赖应用自身的 hash 路由
 - **素材提取** `src/extract.ts`：纯函数，遍历用户消息的文本与附件、助手消息的文本与工具调用输入/输出，提取链接、本地文件路径、图片与文档并按类型和来源去重
 
 ## 开发
@@ -88,9 +88,9 @@ npm run build       # 构建 GUI（输出 dist/gui-experimental.cjs）
 
 ## 已知限制
 
-- 依赖 OpenCode Desktop 的 experimental GUI 插件接口与时间线 hash 定位行为，未来版本可能失效
+- 依赖 OpenCode Desktop 的 experimental GUI 插件接口与时间线 DOM 结构（`[data-message-id]`、`#message-<id>`、可滚动容器），未来版本可能失效
 - 只扫描当前已加载及可继续分页加载的会话消息；素材提取基于工具调用的通用输入字段（`path` / `url` 等）与常见工具名，自定义工具可能无法识别
-- hash 定位依赖桌面端内置的 `#message-<id>` 路由；若未来移除该行为，会退回为仅对已渲染消息进行 `scrollIntoView`
+- 跳转到尚未加载的更早会话需要先点击面板中的「加载更早的消息」
 
 ## License
 

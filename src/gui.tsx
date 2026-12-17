@@ -77,8 +77,55 @@ function messageHash(id: string): string {
   return `#message-${id}`
 }
 
-function findTimelineRow(id: string): HTMLElement | null {
+function parseMessageHash(value: string): string | null {
+  const prefix = "#message-"
+  if (!value.startsWith(prefix)) return null
+  const id = value.slice(prefix.length)
+  return id || null
+}
+
+function findTimelineScroller(): HTMLElement | null {
+  if (typeof document === "undefined") return null
+  const isVisible = (el: Element): boolean => {
+    const rect = el.getBoundingClientRect()
+    return (
+      rect.width > 0 &&
+      rect.height > 0 &&
+      rect.bottom > 0 &&
+      rect.top < window.innerHeight &&
+      rect.right > 0 &&
+      rect.left < window.innerWidth
+    )
+  }
+  const rows = Array.from(document.querySelectorAll("[data-message-id]"))
+  const anchor = rows.find(isVisible) ?? null
+  const candidates: (Element | null)[] = [anchor]
+  if (!anchor) {
+    candidates.push(
+      ...Array.from(document.querySelectorAll("[data-session-title]")).filter(isVisible),
+      ...rows.filter((row) => (row as HTMLElement).offsetParent !== null),
+    )
+  }
+  for (const candidate of candidates) {
+    let node: HTMLElement | null = candidate?.parentElement ?? null
+    while (node) {
+      const style = window.getComputedStyle(node)
+      if (/(auto|scroll)/.test(style.overflowY) && node.scrollHeight > node.clientHeight + 8) return node
+      node = node.parentElement
+    }
+  }
+  return null
+}
+
+function findTimelineMessage(id: string, scroller?: HTMLElement | null): HTMLElement | null {
   try {
+    if (scroller) {
+      const escaped = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(id) : id.replace(/"/g, '\\"')
+      const byId = scroller.querySelector(`[id="message-${escaped}"]`) ?? scroller.querySelector(`[data-message-id="${escaped}"][data-timeline-row="UserMessage"]`)
+      if (byId instanceof HTMLElement) return byId
+    }
+    const byId = document.getElementById(`message-${id}`)
+    if (byId instanceof HTMLElement) return byId
     const escaped = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(id) : id.replace(/"/g, '\\"')
     const row = document.querySelector(`[data-message-id="${escaped}"][data-timeline-row="UserMessage"]`)
     return row instanceof HTMLElement ? row : null
@@ -87,32 +134,12 @@ function findTimelineRow(id: string): HTMLElement | null {
   }
 }
 
-/**
- * Scroll the conversation timeline to a user message.
- *
- * The app's timeline listens to the route hash `#message-<id>` (its own
- * message-jump mechanism: it pages history until the target is loaded and
- * scrolls it into view). Setting `location.hash` triggers that path. If the
- * hash already names this message nothing would change, so scroll the mounted
- * row directly (or bounce the hash if the row is not mounted).
- */
-function jumpToMessage(id: string): void {
-  if (typeof window === "undefined") return
-  const hash = messageHash(id)
-  if (window.location.hash === hash) {
-    const row = findTimelineRow(id)
-    if (row) {
-      row.scrollIntoView({ behavior: "smooth", block: "start" })
-      return
-    }
-    // Re-trigger the app's seek: clear and re-apply the hash.
-    window.location.hash = ""
-    window.setTimeout(() => {
-      window.location.hash = hash
-    }, 40)
-    return
-  }
-  window.location.hash = hash
+function waitForFrame(): Promise<void> {
+  return new Promise((resolve) => requestAnimationFrame(() => resolve()))
+}
+
+function wait(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms))
 }
 
 function segmentStyle(): Record<string, string> {
@@ -200,9 +227,11 @@ function Navigator(props: { session: MountedSession }) {
     }
   }
 
-  const [hash, setHash] = createSignal(typeof window !== "undefined" ? window.location.hash : "")
+  const [activeMessageID, setActiveMessageID] = createSignal<string | null>(
+    typeof window !== "undefined" ? parseMessageHash(window.location.hash) : null,
+  )
   if (typeof window !== "undefined") {
-    const onHash = () => setHash(window.location.hash)
+    const onHash = () => setActiveMessageID(parseMessageHash(window.location.hash))
     window.addEventListener("hashchange", onHash)
     window.addEventListener("popstate", onHash)
     onCleanup(() => {
@@ -211,13 +240,127 @@ function Navigator(props: { session: MountedSession }) {
     })
   }
 
-  const activeMessageID = createMemo<string | null>(() => {
-    const value = hash()
-    const prefix = "#message-"
-    if (!value.startsWith(prefix)) return null
-    const id = value.slice(prefix.length)
-    return id || null
-  })
+  let jumpToken = 0
+
+  /**
+   * Scroll the conversation timeline to a user message.
+   *
+   * The timeline is virtualized, so an off-screen row does not exist in the
+   * DOM yet. Scroll the timeline's own scroller and binary-search the scroll
+   * offset using the mounted rows' message ids until the target row renders,
+   * then align it to the top of the viewport. The URL hash is kept as a state
+   * marker without triggering the app's own hash handling (which only reacts
+   * when its router observes a navigation).
+   */
+  async function jumpToMessage(id: string): Promise<void> {
+    if (typeof window === "undefined") return
+    const token = ++jumpToken
+    setActiveMessageID(id)
+    try {
+      window.history.replaceState(
+        window.history.state,
+        "",
+        `${window.location.pathname}${window.location.search}${messageHash(id)}`,
+      )
+    } catch {
+      // history may be unavailable; scrolling still works
+    }
+    const scroller = findTimelineScroller()
+    if (!scroller) return
+    const settleScroll = (target: HTMLElement) => {
+      target.scrollIntoView({ behavior: "smooth", block: "start" })
+      window.setTimeout(() => {
+        if (token !== jumpToken) return
+        const row = findTimelineMessage(id, scroller)
+        if (!row) return
+        const rel = row.getBoundingClientRect().top - scroller.getBoundingClientRect().top
+        if (rel < 0 || rel > 120) row.scrollIntoView({ behavior: "auto", block: "start" })
+      }, 480)
+    }
+    const mounted = findTimelineMessage(id, scroller)
+    if (mounted) {
+      settleScroll(mounted)
+      return
+    }
+    const userOrder = new Map(userMessages().map((message, index) => [message.id, index]))
+    const targetOrder = userOrder.get(id)
+    const maxScroll = () => Math.max(0, scroller.scrollHeight - scroller.clientHeight)
+    const settle = async () => {
+      await waitForFrame()
+      await waitForFrame()
+      await wait(40)
+    }
+    let found: HTMLElement | null = null
+    // Quick pass: jump to the offset estimated from the message's position in
+    // the loaded history, then fall back to a binary search over scroll offsets.
+    if (targetOrder !== undefined && userOrder.size > 1) {
+      scroller.scrollTop = Math.round(maxScroll() * (targetOrder / (userOrder.size - 1)))
+      await settle()
+      if (token !== jumpToken) return
+      found = findTimelineMessage(id, scroller)
+    }
+    if (!found) {
+      let lo = 0
+      let hi = maxScroll()
+      for (let i = 0; i < 28 && lo <= hi; i++) {
+        if (token !== jumpToken) return
+        hi = Math.max(hi, maxScroll())
+        const mid = Math.floor((lo + hi) / 2)
+        scroller.scrollTop = mid
+        await settle()
+        if (token !== jumpToken) return
+        found = findTimelineMessage(id, scroller)
+        if (found) break
+        const rows = Array.from(scroller.querySelectorAll("[data-message-id]"))
+        let minIndex = Infinity
+        let maxIndex = -Infinity
+        let sameTurn = false
+        for (const row of rows) {
+          const rowId = row.getAttribute("data-message-id")
+          if (!rowId) continue
+          const index = userOrder.get(rowId)
+          if (index === undefined) continue
+          if (index < minIndex) minIndex = index
+          if (index > maxIndex) maxIndex = index
+          if (index === targetOrder) sameTurn = true
+        }
+        if (sameTurn) {
+          // The target's turn is mounted but its user message row scrolled above.
+          hi = mid - 1
+          continue
+        }
+        if (targetOrder === undefined || maxIndex === -Infinity) {
+          // Fall back to lexicographic message id order.
+          let direction = 0
+          for (const row of rows) {
+            const rowId = row.getAttribute("data-message-id")
+            if (!rowId) continue
+            direction = rowId < id ? 1 : -1
+          }
+          if (direction === 0) break
+          if (direction > 0) lo = mid + 1
+          else hi = mid - 1
+          continue
+        }
+        if (maxIndex < targetOrder) lo = mid + 1
+        else if (minIndex > targetOrder) hi = mid - 1
+        else {
+          // Target order falls between mounted rows but its row is not rendered.
+          lo = mid + 1
+        }
+      }
+    }
+    if (token !== jumpToken) return
+    if (!found) {
+      ctx.toast.show({
+        title: "未找到该消息",
+        description: "会话可能尚未加载到这条消息",
+        variant: "error",
+      })
+      return
+    }
+    settleScroll(found)
+  }
 
   // Keep the transcript synced for the routed session (initial load / switch).
   createEffect(() => {
