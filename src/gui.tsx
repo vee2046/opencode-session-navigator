@@ -25,6 +25,7 @@ import {
   type IconName,
   type MountedSession,
   type PanelTab,
+  type PluginOptions,
 } from "@opencode/plugin/gui"
 import {
   extractAssets,
@@ -106,21 +107,28 @@ function findTimelineTarget(id: string): TimelineTarget | null {
 }
 
 /**
- * Extra lift applied on top of the app's own alignment.
+ * Default lift applied to the jumped message, in pixels.
  *
  * The desktop app parks the target message right below the sticky session
- * header, which leaves it a bit low in the viewport. Lifting it a little
- * more puts the message higher on screen.
+ * header; the offset moves the target away from that spot. A positive offset
+ * lifts the message (higher on screen), a negative one lowers it.
  */
-const TARGET_LIFT_PX = 24
+const DEFAULT_JUMP_OFFSET = 100
 
-/** Align the mounted target just below the sticky session header. */
-function alignTimelineTarget(target: TimelineTarget): void {
+/** The configured lift, read from the plugin's `jumpOffset` option. */
+function readJumpOffset(options: PluginOptions | undefined): number {
+  const raw = options?.["jumpOffset"]
+  if (typeof raw === "number" && Number.isFinite(raw)) return Math.trunc(raw)
+  return DEFAULT_JUMP_OFFSET
+}
+
+/** Align the mounted target at the configured offset from the sticky header. */
+function alignTimelineTarget(target: TimelineTarget, offset: number): void {
   const scrollerRect = target.scroller.getBoundingClientRect()
   const rowRect = target.row.getBoundingClientRect()
   const top = Math.max(
     0,
-    rowRect.top - scrollerRect.top + target.scroller.scrollTop - target.titleHeight - TARGET_LIFT_PX,
+    rowRect.top - scrollerRect.top + target.scroller.scrollTop - target.titleHeight + offset,
   )
   if (Math.abs(top - target.scroller.scrollTop) > 2) {
     target.scroller.scrollTo({ top, behavior: "auto" })
@@ -261,23 +269,23 @@ function Navigator(props: { session: MountedSession }) {
    * session header. Verification after a short settle also corrects the small
    * offset the app sometimes leaves when it scrolls a virtualized row.
    */
-  function scheduleAlignment(id: string, seq: number, deadline: number): void {
+  function scheduleAlignment(id: string, seq: number, deadline: number, offset: number): void {
     if (seq !== jumpSeq) return
     const target = findTimelineTarget(id)
     if (target) {
-      alignTimelineTarget(target)
+      alignTimelineTarget(target, offset)
       alignTimer = window.setTimeout(() => {
         alignTimer = undefined
         if (seq !== jumpSeq) return
         const settled = findTimelineTarget(id)
-        if (settled) alignTimelineTarget(settled)
+        if (settled) alignTimelineTarget(settled, offset)
       }, 350)
       return
     }
     if (Date.now() > deadline) return
     alignTimer = window.setTimeout(() => {
       alignTimer = undefined
-      scheduleAlignment(id, seq, deadline)
+      scheduleAlignment(id, seq, deadline, offset)
     }, 120)
   }
 
@@ -310,7 +318,7 @@ function Navigator(props: { session: MountedSession }) {
         ctx.toast.show({ title: "跳转失败", description: "未能定位到对话中的该条消息", variant: "error" })
         return
       }
-      scheduleAlignment(id, seq, Date.now() + 6000)
+      scheduleAlignment(id, seq, Date.now() + 6000, readJumpOffset(ctx.options))
     }, 150)
   }
 
