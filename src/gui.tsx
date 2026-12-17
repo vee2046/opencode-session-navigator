@@ -105,11 +105,23 @@ function findTimelineTarget(id: string): TimelineTarget | null {
   return null
 }
 
+/**
+ * Extra lift applied on top of the app's own alignment.
+ *
+ * The desktop app parks the target message right below the sticky session
+ * header, which leaves it a bit low in the viewport. Lifting it a little
+ * more puts the message higher on screen.
+ */
+const TARGET_LIFT_PX = 24
+
 /** Align the mounted target just below the sticky session header. */
 function alignTimelineTarget(target: TimelineTarget): void {
   const scrollerRect = target.scroller.getBoundingClientRect()
   const rowRect = target.row.getBoundingClientRect()
-  const top = Math.max(0, rowRect.top - scrollerRect.top + target.scroller.scrollTop - target.titleHeight)
+  const top = Math.max(
+    0,
+    rowRect.top - scrollerRect.top + target.scroller.scrollTop - target.titleHeight - TARGET_LIFT_PX,
+  )
   if (Math.abs(top - target.scroller.scrollTop) > 2) {
     target.scroller.scrollTo({ top, behavior: "auto" })
   }
